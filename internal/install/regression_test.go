@@ -98,6 +98,70 @@ func TestGuardrailsHandleMixedWrappedAndRawChains(t *testing.T) {
 	}
 }
 
+func TestClaudeHookUsesAvailableJSONTool(t *testing.T) {
+	if runtime.GOOS == "windows" {
+		t.Skip("Bash hooks")
+	}
+	bash, err := exec.LookPath("bash")
+	if err != nil {
+		t.Skip("bash unavailable")
+	}
+	rewritten := "build-brief ./gradlew test"
+	payload, _ := json.Marshal(map[string]any{"tool_name": "Bash", "tool_input": map[string]string{"command": "./gradlew test"}})
+	cases := []struct {
+		name  string
+		tools []string
+		deny  bool
+	}{
+		{"jq", []string{"jq"}, true},
+		{"python3", []string{"python3"}, true},
+		{"none", nil, false},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			// Restrict PATH to the selected JSON tool so the hook cannot pick another one.
+			dir := t.TempDir()
+			for _, tool := range append([]string{"cat"}, tc.tools...) {
+				path, err := exec.LookPath(tool)
+				if err != nil {
+					t.Skip(tool + " unavailable")
+				}
+				if err := os.Symlink(path, filepath.Join(dir, tool)); err != nil {
+					t.Fatal(err)
+				}
+			}
+			if err := os.WriteFile(filepath.Join(dir, "build-brief"), []byte("#!/bin/sh\nprintf '%s\\n' '"+rewritten+"'\n"), 0700); err != nil {
+				t.Fatal(err)
+			}
+			cmd := exec.Command(bash, "-c", claudePluginPreToolUseScript())
+			cmd.Env = append(os.Environ(), "PATH="+dir)
+			cmd.Stdin = strings.NewReader(string(payload))
+			output, err := cmd.Output()
+			if err != nil {
+				t.Fatalf("hook: %v: %s", err, output)
+			}
+			if !tc.deny {
+				if len(output) != 0 {
+					t.Fatalf("expected no decision without a JSON tool, got %s", output)
+				}
+				return
+			}
+			var decision struct {
+				HookSpecificOutput struct {
+					PermissionDecision       string `json:"permissionDecision"`
+					PermissionDecisionReason string `json:"permissionDecisionReason"`
+				} `json:"hookSpecificOutput"`
+			}
+			if err := json.Unmarshal(output, &decision); err != nil {
+				t.Fatalf("invalid decision JSON: %v: %s", err, output)
+			}
+			if decision.HookSpecificOutput.PermissionDecision != "deny" || !strings.HasSuffix(decision.HookSpecificOutput.PermissionDecisionReason, rewritten) {
+				t.Fatalf("unexpected decision: %s", output)
+			}
+		})
+	}
+}
+
 func TestTOMLEditsKeepMultilineStringsAndOtherTables(t *testing.T) {
 	path := filepath.Join(t.TempDir(), "config.toml")
 	original := "notes = '''\n[features]\nhooks = false\n'''\n[ features ] # flags\nplugin_hooks = false\n[other] # leave intact\nhooks = false\n"

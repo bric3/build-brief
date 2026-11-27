@@ -1195,39 +1195,61 @@ if ! command -v build-brief >/dev/null 2>&1; then
   exit 0
 fi
 
+# Prefer jq: it starts much faster than Python, which matters because Claude Code
+# runs this hook before every Bash command. The probe runs on each invocation,
+# so installing jq later is picked up without reinstalling the hook.
+json_tool=""
+if command -v jq >/dev/null 2>&1; then
+  json_tool="jq"
+else
+  for candidate in python3 python; do
+    candidate_path="$(command -v "$candidate" 2>/dev/null || true)"
+    # Skip the Windows Store alias, which opens the Store instead of running Python.
+    if [[ -n "$candidate_path" && "$candidate_path" != *WindowsApps* ]]; then
+      json_tool="$candidate_path"
+      break
+    fi
+  done
+fi
+if [[ -z "$json_tool" ]]; then
+  exit 0
+fi
+
+# A native jq.exe translates LF to CRLF unless --binary is given (Git Bash, MSYS2, Cygwin).
+jq_binary=""
+case "${OSTYPE:-}" in
+  msys* | cygwin*) jq_binary="--binary" ;;
+esac
+
 payload="$(cat)"
 if [[ -z "$payload" ]]; then
   exit 0
 fi
 
-original_command="$(python3 - "$payload" <<'PY'
+if [[ "$json_tool" == "jq" ]]; then
+  original_command="$(printf '%s' "$payload" | jq ${jq_binary:+"$jq_binary"} -j \
+    'if type == "object" and .tool_name == "Bash" and (.tool_input.command | type) == "string" then .tool_input.command else empty end' \
+    2>/dev/null || true)"
+else
+  original_command="$(printf '%s' "$payload" | "$json_tool" -c '
 import json
 import sys
 
 try:
-    payload = json.loads(sys.argv[1])
+    payload = json.load(sys.stdin)
 except Exception:
-    print("")
     raise SystemExit(0)
 
-if not isinstance(payload, dict):
-    print("")
+if not isinstance(payload, dict) or payload.get("tool_name") != "Bash":
     raise SystemExit(0)
 
-tool_name = payload.get("tool_name", "")
-if tool_name != "Bash":
-    print("")
-    raise SystemExit(0)
-
-tool_input = payload.get("tool_input", {})
-if not isinstance(tool_input, dict):
-    print("")
-    raise SystemExit(0)
-
-command = tool_input.get("command", "")
-print(command if isinstance(command, str) else "")
-PY
-)"
+tool_input = payload.get("tool_input")
+command = tool_input.get("command") if isinstance(tool_input, dict) else None
+if isinstance(command, str):
+    # Write bytes to keep LF line endings on Windows.
+    sys.stdout.buffer.write(command.encode("utf-8"))
+' 2>/dev/null || true)"
+fi
 
 if [[ -z "$original_command" ]]; then
   exit 0
@@ -1238,23 +1260,32 @@ if [[ -z "$rewritten_command" || "$rewritten_command" == "$original_command" ]];
   exit 0
 fi
 
-python3 - "$rewritten_command" <<'PY'
+if [[ "$json_tool" == "jq" ]]; then
+  jq ${jq_binary:+"$jq_binary"} -nc --arg rewritten "$rewritten_command" '{
+    hookSpecificOutput: {
+      hookEventName: "PreToolUse",
+      permissionDecision: "deny",
+      permissionDecisionReason: ("Routine Gradle command or chain intercepted by build-brief. Use: " + $rewritten)
+    }
+  }'
+else
+  "$json_tool" -c '
 import json
 import sys
 
-rewritten = sys.argv[1]
 json.dump(
     {
         "hookSpecificOutput": {
             "hookEventName": "PreToolUse",
             "permissionDecision": "deny",
-            "permissionDecisionReason": f"Routine Gradle command or chain intercepted by build-brief. Use: {rewritten}",
+            "permissionDecisionReason": "Routine Gradle command or chain intercepted by build-brief. Use: " + sys.argv[1],
         }
     },
     sys.stdout,
     separators=(",", ":"),
 )
-PY
+' "$rewritten_command"
+fi
 `
 }
 
